@@ -31,7 +31,7 @@ The source workspace is only read, never modified.
 | Suites | Suites | ✅ | Hierarchy preserved |
 | Test cases | Test cases | ✅ | Ids preserved with `cases.preserve_ids` |
 | Test plans | Test plans | ✅ | Runs are linked to them only if you choose to, see [test plans and test runs](#test-plans-and-test-runs) |
-| Test runs | Test runs | ✅ | Case scope, dates, milestone, configurations, completion, and optionally the plan link |
+| Test runs | Test runs | ✅ | Case scope, dates, milestone, configurations, completion, and optionally the plan link. Cases with parameters: see [limitations](#3-known-limitations) |
 | Test results | Test results | ✅ | Status, comments, steps, attachments, author, timing |
 | Defects | Defects | ⚠️ Partial | Created and resolved; links to runs and results may be missing |
 
@@ -60,7 +60,8 @@ These are limits of the public API or deliberate trade-offs. Read them before pl
 | **Test plan to run link** | You choose between keeping each run's plan link and keeping its exact case list. You cannot have both. See [test plans and test runs](#test-plans-and-test-runs) |
 | **Defects** | Created and resolved, but linking to runs and results is not guaranteed through the public API. Verify in the target |
 | **Unlinked results** | Results whose case was deleted in the source, or that came from an automated reporter, cannot be tied to a case. They appear as "Automated Test N" entries without suite structure. If the target project creates cases from automated results, each becomes a repository case, so **the target can show more cases than the source**: in our own testing, a source project with 76 cases and 239 deleted-but-still-referenced cases produced 519 cases in the target |
-| **Parameterized results** | The API references the case only, not the parameter variation. All results land on a single variation |
+| **Parameterized results** | The API does not return which parameter combination a result was for, so the rows per combination cannot be rebuilt. In the target, each result on a case with parameters gets its own row, labelled "Source result: N" in the order they ran, with its own status. A run therefore shows the same executed rows and statuses as the source when each combination ran once. A retried combination shows each attempt as a row, and for a case with results, combinations without one are not recreated. A case with parameters that was not run at all keeps its untested combination rows (within Qase's limit of 1,024). The report names every run whose status differs from the source. A case over that limit with no result does not appear in the run, and the combination rows a case gets are the ones it has now, not the ones it had when the run was made. Runs linked to their plan (`runs.link_to_plan: true`) keep the plan's combination rows, untested, and the results of a case with parameters land on one extra row |
+| **Untested steps** | v2 has no "untested" status for a step, so a step that was not executed is left out of the result rather than shown with a status it never had |
 | **Attachments over 32 MB** | Cannot be uploaded through the API. Skipped and named in the migration report; the case or result keeps its text but loses the reference |
 | **Custom field of a different type** | If the target already has a field with the same title but a different type or entity, it is not reused, because a field's type cannot be changed. The field is reported, cases migrate, and only that field's values are missing. See [custom fields in a reused workspace](#custom-fields-in-a-reused-workspace) |
 | **Rejected case batches** | Cases are created in batches of 20, and the API rejects a whole batch if one case is invalid. The report names the affected source case ids |
@@ -72,7 +73,6 @@ These are limits of the public API or deliberate trade-offs. Read them before pl
 | **Authors** | An author with no matching user in the target is attributed to `users.default` |
 | **Order of cases inside a suite** | The suite tree itself is migrated, parents and all, and every case lands in the right suite. What cannot be set is the **order of cases within a suite**: no case endpoint accepts a position, so cases appear in the order they were read from the source |
 | **Run "Finished at"** | A completed run shows the date the migration ran, not the original one. The finish time is accepted when the run is created, but completing a run overwrites it with the current time and `PATCH /run` has no field to set it back. A run can keep its real finish time or show as completed, not both, so the migration completes the run |
-| **Parameterised cases in old runs** | If a case gained parameters *after* a run was executed, that case can appear more than once in the migrated run. The migration creates the case as it is now, parameters included, and Qase expands a parameterised case in a run into one row per combination, while the original result has no parameters and lands on its own row. The API exposes no history, so the pre-parameter version of the case cannot be recreated |
 
 ### Test plans and test runs
 
@@ -425,7 +425,8 @@ runs                          : 45/45 migrated (45 already migrated by a previou
 What to know about resume:
 
 - **Keep the same `mappings.json`.** It is how the migration knows what already exists. Without it, resume has nothing to reuse.
-- **Results are resumed per run.** A run whose results were fully sent is skipped. If the source could not be read for a run, that run is reported and retried next time. If the migration is killed halfway through sending one run's results, that run's results can be sent twice.
+- **Results are resumed per run.** A run whose results were fully sent is skipped. If the source could not be read for a run, that run is reported and retried next time. If the migration is killed halfway through sending one run's results, that run's results are sent again; each carries its source result's hash as an idempotency key, so Qase does not store them twice.
+- **Runs recorded by an earlier version are reused as they are.** Before 1.6.0 a resume did not recognise the runs in `mappings.json` and created them again. Now it reuses them, with the shape the earlier version gave them. To rebuild a project's runs with the current behaviour, delete its runs in the target, remove the project's entries under `runs`, `results_done` and `param_cases_left_out` in `mappings.json`, then resume.
 - **Attachments are recorded when their step ends.** An interrupted attachment step starts again, but files already in the target are recognised and not uploaded twice.
 - **Parallel runs record per project.** With `parallel_project_migration`, a project's progress is written to `mappings.json` when that project finishes, or when the run is stopped with Ctrl+C or fails. A process killed outright loses the projects still in progress; set `parallel_project_migration: false` for step-by-step saves.
 - Deleting a migrated entity in the target and resuming does not recreate it, because the mappings still point at it. Delete the project in the target and run again without `--resume` instead.
@@ -442,9 +443,14 @@ What to know about resume:
 | `Failed to get users: 401 ... Bearer token is invalid` | SCIM token wrong, expired, or for the other workspace | Generate a new SCIM token in that workspace. Users are then matched through the API instead, which works for existing users but cannot create them |
 | Many more cases in the target than in the source | Unlinked results created cases in the target, see [limitations](#3-known-limitations) | Expected for results of deleted cases. If you do not want them as repository cases, check the target project's settings for creating cases from automated results before migrating |
 | `Custom field ... already exists with a different type` | A field left by an earlier run, or an unrelated field with the same name | Delete it in the target and run again |
+| `N run(s) contain cases with parameters that have results` | Each of their results gets its own row, labelled "Source result: N", see [limitations](#3-known-limitations) | Expected. All results are migrated |
+| `Run N ...: <status> in the source, <status> in the target` | A case's parameter combinations could not be rebuilt: retries are rows of their own and untried combinations are not recreated, see [limitations](#3-known-limitations) | Expected. Check the listed runs |
+| `N run(s) were still being completed by Qase ... not compared` | Qase completes runs in the background, and these had not finished within 3 minutes | Check those runs' status in the target by hand |
+| `Run N ... created without one` (a case with more than 1,024 parameter combinations) | Qase refused the run's case list for that limit | Expected; the run and its results are migrated. Cases with no result in that run do not appear in it |
+| `Run N ... was not created (HTTP ...)` | Qase refused that run; the message gives its reason | Fix the cause, then `--resume`: only the missing runs are created, with their results |
 | `N of 20 cases were not created` | The API rejected one case, and with it the batch | The message names the source case ids. Check those cases in the source |
 | `Attachment ... was not migrated: the link led to a Qase sign-in page` | An old public file link in a source workspace with private attachments, and the file is no longer stored under that hash | Check that the file still opens in the source; the case or result keeps its text
-| The run is slow or pauses | Qase rate limiting, or many attachments | Expected. The run backs off and continues. Use `--skip-attachments` for a quick trial |
+| The run is slow or pauses | Qase rate limiting, many attachments, or, at the end of each project, up to 3 minutes waiting for Qase to finish completing runs before their status is compared | Expected. The run backs off and continues. Use `--skip-attachments` for a quick trial |
 | The run waits at `Type yes (exactly)` | `users.create` is on and there are users to create | Type `yes`, or set `users.skip_creation_confirm: true` for an unattended run |
 
 ## 12. Getting help

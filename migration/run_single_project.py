@@ -338,6 +338,19 @@ def run_single_project_migration(
         except Exception as e:
             logger.error("✗ Test results migration failed: %s", e, exc_info=True)
             _save()
+
+        try:
+            from migration.create.runs import report_run_status_changes
+            from migration.extract.runs import extract_runs
+            runs_for_status = source_runs_precached
+            if runs_for_status is None:
+                runs_for_status = extract_runs(source_service, project_code_source)
+            report_run_status_changes(
+                target_service, project_code_source, project_code_target,
+                runs_for_status or [], run_mapping, mappings,
+            )
+        except Exception as e:
+            logger.warning("Run statuses were not compared with the source: %s", e)
         
         step_log_info(logger, "\nMigrating defects for %s...", project_code_source)
         try:

@@ -439,13 +439,9 @@ def _merge_result_steps_with_case_steps(
     # own files describe the test, so they never become result attachments.
     cs = [{k: v for k, v in c.items() if k != "attachments"} for c in cs]
     if not rs:
-        synth: List[Dict[str, Any]] = []
-        for c in cs:
-            d = dict(c)
-            if d.get("status") is None and d.get("status_id") is None and parent_status_id is not None:
-                d["status_id"] = parent_status_id
-            synth.append(d)
-        return synth
+        # The result recorded no steps. Building them from the case gave every
+        # step a status nobody recorded ("passed" by default), so none are sent.
+        return []
 
     out: List[Dict[str, Any]] = []
     n = max(len(rs), len(cs))
@@ -848,11 +844,18 @@ def status_fallback_for(status: str) -> str:
     return _STATUS_OVERRIDES.get(_normalise_status_slug(status), "skipped")
 
 
-def _map_step_status_v2(val: Any) -> ResultStepStatus:
+def _map_step_status_v2(val: Any) -> Optional[ResultStepStatus]:
+    """
+    The step's recorded status, or None when it has none (untested) or one v2
+    does not accept. v2 has no "untested" step status, and defaulting to
+    "passed" reported steps as passed that were never executed.
+    """
     if val is None:
-        return ResultStepStatus.PASSED
+        return None
     if isinstance(val, str):
         v = val.lower().strip()
+        if v.isdigit():
+            return _STEP_INT_TO_V2.get(int(v))
         if v in ("passed", "pass"):
             return ResultStepStatus.PASSED
         if v in ("failed", "fail"):
@@ -863,10 +866,23 @@ def _map_step_status_v2(val: Any) -> ResultStepStatus:
             return ResultStepStatus.SKIPPED
         if v in ("in_progress", "in progress", "pending"):
             return ResultStepStatus.IN_PROGRESS
-        return ResultStepStatus.PASSED
+        return None
+    if isinstance(val, bool):
+        return None
     if isinstance(val, int):
-        return _STEP_INT_TO_V2.get(val, ResultStepStatus.PASSED)
-    return ResultStepStatus.PASSED
+        return _STEP_INT_TO_V2.get(val)
+    return None
+
+
+# Most severe first: a parent step with no status of its own takes the worst
+# status among its children, as Qase shows it.
+_STEP_STATUS_SEVERITY = (
+    ResultStepStatus.FAILED,
+    ResultStepStatus.BLOCKED,
+    ResultStepStatus.IN_PROGRESS,
+    ResultStepStatus.SKIPPED,
+    ResultStepStatus.PASSED,
+)
 
 
 def _result_duration_ms(result_dict: Dict[str, Any]) -> Optional[int]:
@@ -941,8 +957,31 @@ def _build_v2_step(
     step_status_raw = sd.get("status")
     if step_status_raw is None:
         step_status_raw = sd.get("status_id")
+    step_status = _map_step_status_v2(step_status_raw)
+
+    nested = sd.get("steps")
+    nested_dicts: Optional[List[Dict[str, Any]]] = None
+    if nested and isinstance(nested, list):
+        nested_dicts = []
+        for ch in nested:
+            child_rs = _build_v2_step(ch, attachment_mapping, target_workspace_hash, target_urls)
+            if child_rs:
+                nested_dicts.append(child_rs.model_dump(by_alias=True, exclude_none=True))
+
+    if step_status is None:
+        child_statuses = set()
+        for c in nested_dicts or []:
+            st = (c.get("execution") or {}).get("status")
+            child_statuses.add(str(getattr(st, "value", st) or ""))
+        step_status = next(
+            (st for st in _STEP_STATUS_SEVERITY if st.value in child_statuses), None
+        )
+    if step_status is None:
+        # Not executed in the source: left out rather than shown with a status.
+        return None
+
     step_exec_kwargs: Dict[str, Any] = {
-        "status": _map_step_status_v2(step_status_raw),
+        "status": step_status,
         "start_time": None,
         "end_time": None,
     }
@@ -958,15 +997,6 @@ def _build_v2_step(
             pass
 
     execution = ResultStepExecution(**step_exec_kwargs)
-
-    nested = sd.get("steps")
-    nested_dicts: Optional[List[Dict[str, Any]]] = None
-    if nested and isinstance(nested, list):
-        nested_dicts = []
-        for ch in nested:
-            child_rs = _build_v2_step(ch, attachment_mapping, target_workspace_hash, target_urls)
-            if child_rs:
-                nested_dicts.append(child_rs.model_dump(by_alias=True, exclude_none=True))
 
     if nested_dicts:
         return ResultStep(
@@ -1331,6 +1361,11 @@ def _source_to_result_create_v2(
         kwargs["params"] = str_params
     if param_groups:
         kwargs["param_groups"] = param_groups
+    elif str_params and SOURCE_RESULT_PARAM in str_params:
+        # Without param_groups, Qase applies the case's own groups and refuses a
+        # result that does not carry their parameters. An empty list says the
+        # label belongs to no group.
+        kwargs["param_groups"] = []
     if row_id:
         kwargs["id"] = row_id
     if v2_signature:
@@ -1669,6 +1704,49 @@ def _target_run_start_epoch(
         return None
 
 
+# The parameter that gives each result of a case with parameters its own row.
+# The API does not return a result's real combination, so the label only says
+# which source result the row holds, never a combination it may not have been.
+SOURCE_RESULT_PARAM = "Source result"
+
+
+def label_results_of_left_out_cases(
+    source_results: List[Any], left_out_case_ids: Any
+) -> int:
+    """
+    Number the results of each case left out of the run's case list, in the
+    order they ran (then by hash, so a resume numbers them the same), and give
+    each a ``Source result`` parameter. Qase tells rows apart by parameter
+    values, so each result lands on its own row. Returns how many were labelled.
+    """
+    wanted = set()
+    for cid in left_out_case_ids or ():
+        try:
+            wanted.add(int(cid))
+        except (TypeError, ValueError):
+            continue
+    if not wanted:
+        return 0
+    by_case: Dict[int, List[Dict[str, Any]]] = {}
+    for item in source_results:
+        if not isinstance(item, dict):
+            continue
+        try:
+            cid = int(item.get("case_id"))
+        except (TypeError, ValueError):
+            continue
+        if cid in wanted:
+            by_case.setdefault(cid, []).append(item)
+    labelled = 0
+    for items in by_case.values():
+        items.sort(key=lambda d: (str(d.get("end_time") or ""), str(d.get("hash") or "")))
+        for number, item in enumerate(items, 1):
+            item["params"] = {SOURCE_RESULT_PARAM: str(number)}
+            item.pop("param_groups", None)
+            labelled += 1
+    return labelled
+
+
 def _build_batch_rows_for_source_run(
     source_results: List[Any],
     *,
@@ -1842,6 +1920,18 @@ def _migrate_results_one_source_run(
             source_run_id=source_run_id,
             target_run_id=target_run_id,
             n_raw_results=len(source_results),
+        )
+
+    left_out = (getattr(mappings, "param_cases_left_out", None) or {}).get(
+        project_code_source, {}
+    ).get(str(source_run_id))
+    n_labelled = label_results_of_left_out_cases(source_results, left_out)
+    if trace and n_labelled:
+        trace.event(
+            "results_labelled_one_row_each",
+            project_source=project_code_source,
+            source_run_id=source_run_id,
+            n_labelled=n_labelled,
         )
 
     # The target run's start is the floor the API enforces on result times.

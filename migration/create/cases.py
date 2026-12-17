@@ -316,6 +316,46 @@ def transform_case_data(
     return case_data
 
 
+def case_has_parameters(case: Dict[str, Any]) -> bool:
+    """True when a source case has parameters, in either API shape."""
+    return bool(case.get('parameters')) or bool(case.get('params'))
+
+
+def case_combination_count(case: Dict[str, Any]) -> Optional[int]:
+    """
+    How many rows a run gives this case: the product of each parameter's
+    number of values, a group counting once (its number of rows), which is how
+    Qase applies its limit of 1,024. None when the shape is not recognised.
+    """
+    parameters = case.get('parameters')
+    if parameters:
+        total = 1
+        for param in parameters:
+            pd = param if isinstance(param, dict) else to_dict(param)
+            items = pd.get('items')
+            item = pd.get('item')
+            if isinstance(items, list) and items:
+                first = items[0] if isinstance(items[0], dict) else to_dict(items[0])
+                count = len(first.get('values') or [])
+            elif isinstance(item, dict):
+                count = len(item.get('values') or [])
+            elif isinstance(pd.get('values'), list):
+                count = len(pd['values'])
+            else:
+                return None
+            total *= max(count, 1)
+        return total
+    legacy = case.get('params')
+    if isinstance(legacy, dict) and legacy:
+        # Groups are not visible in this shape, so this can only overcount,
+        # which at worst leaves a case out of a run's case list.
+        total = 1
+        for values in legacy.values():
+            total *= max(len(values) if isinstance(values, list) else 1, 1)
+        return total
+    return 1
+
+
 def migrate_cases(
     source_service: QaseService,
     target_service: QaseService,
@@ -393,6 +433,21 @@ def migrate_cases(
         mappings.source_case_ids = {}
     mappings.source_case_ids[project_code_source] = {
         int(c['id']) for c in all_source_cases if c.get('id') is not None
+    }
+
+    # Cases with parameters. The runs step leaves them out of a run's case list:
+    # see migrate_runs for why.
+    if not hasattr(mappings, 'parameterised_case_ids'):
+        mappings.parameterised_case_ids = {}
+    mappings.parameterised_case_ids[project_code_source] = {
+        int(c['id']) for c in all_source_cases
+        if c.get('id') is not None and case_has_parameters(c)
+    }
+    if not hasattr(mappings, 'case_combinations'):
+        mappings.case_combinations = {}
+    mappings.case_combinations[project_code_source] = {
+        int(c['id']): case_combination_count(c) for c in all_source_cases
+        if c.get('id') is not None and case_has_parameters(c)
     }
 
     # Cases migrated by a previous run are reused, not created a second time.

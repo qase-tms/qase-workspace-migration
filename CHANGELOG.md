@@ -6,6 +6,73 @@ Notable changes to this migration, newest first. Versions follow
 capability that needs no action from you, and a **patch** means fixes and
 documentation.
 
+## 1.6.0 (2026-12-17)
+
+No change to `config.json` is needed. Runs look different in the target for
+cases with parameters (see Changed). If you resume a migration started with an
+earlier version, runs created before the upgrade keep the earlier shape.
+
+### Changed
+- **Each result on a case with parameters gets its own row.** In the source,
+  such a case has one row per parameter combination. The API does not say
+  which combination a result was for, so the combinations cannot be rebuilt.
+  Until now the results landed on an extra row while every combination row
+  stayed untested, so migrated runs looked unexecuted. Now each result gets a
+  row of its own, labelled "Source result: N" in the order they ran, so a run
+  shows as many executed rows, with the same statuses, as it had results. A
+  retried combination shows each attempt as its own row, and for a case with
+  results, combinations without one are not recreated. Runs linked to their
+  plan (`runs.link_to_plan`) are unchanged.
+- **A case with parameters that was not run keeps its untested rows.** If it
+  has no result in a run, it stays in the run's case list (within Qase's limit
+  of 1,024 combinations), so its combination rows show as untested, as in the
+  source.
+
+### Added
+- **The report names every run whose status differs from the source.** With
+  each retry attempt as its own row, a run that passed only after retries can
+  show failed in the target. Each such run is listed with its row counts on
+  both sides, so it can be checked rather than discovered. Qase completes runs
+  in the background, so at the end of each project the migration waits up to
+  3 minutes for that; runs still being completed are named as not compared.
+
+### Fixed
+- **Result steps are no longer made up.** A result that recorded no steps got
+  the test case's steps, all marked passed, and a step that was not executed
+  was sent as passed. Now a result without steps gets none, and a step that was
+  not executed is left out.
+- **Runs that hit Qase's 1,024 combination limit are migrated.** Qase refuses
+  a run whose case list holds a case with more than 1,024 parameter
+  combinations, and a case can pass that limit after an old run was made.
+  Such a case is left out of the case list as above. Should Qase still refuse
+  a run for this reason, the run is created without a case list, and the log
+  names it.
+- **One refused run no longer stops the runs step.** A run without a milestone
+  that Qase refused ended the whole step, so the runs made before it were
+  forgotten, no results were migrated, and every resume made those runs again.
+  Now the refused run is reported with its source run ID and the others go on.
+- **A resume no longer creates runs a second time.** Run IDs saved in
+  `mappings.json` were read back as text and never matched, so a resumed
+  migration did not recognise runs it had already made. Each run is now also
+  saved the moment it is created.
+- **The report shows runs even when the runs step fails.** It had no runs line
+  at all, and could say "every entity migrated in full" with runs missing.
+- **Project codes with a digit, such as B2B, are created.** The Python SDK only
+  allows letters, but Qase accepts digits.
+- **An empty test plan is a warning, not an error.** A plan with no cases in
+  the source cannot be created, since Qase requires at least one, and nothing
+  is lost. The error asked you to migrate cases that do not exist.
+
+### If a run on 1.5.1 stopped at "Too many run case combinations"
+Cases and attachments stay as they are. The runs that run made were never
+saved, so remove them and resume:
+1. In the target project, delete the test runs the migration created. If
+   nobody has run tests in that target project yet, that is all of them.
+2. In `mappings.json`, an empty entry for the project under `results_done` is
+   expected. If the project has an entry under `runs`, or lists run IDs under
+   `results_done`, delete just that entry.
+3. Run again with `--resume`.
+
 ## 1.5.1 (2026-11-23)
 
 ### Fixed

@@ -21,6 +21,19 @@ logger = logging.getLogger(__name__)
 _QASE_RAW_BULK_TIMEOUT = (30.0, 180.0)  # (connect, read) seconds
 
 
+def _int_keyed(mapping: Any) -> Dict[Any, Any]:
+    """Return ``mapping`` with numeric string keys turned into ints (JSON round-trip)."""
+    if not isinstance(mapping, dict):
+        return {}
+    out: Dict[Any, Any] = {}
+    for key, value in mapping.items():
+        try:
+            out[int(key)] = value
+        except (TypeError, ValueError):
+            out[key] = value
+    return out
+
+
 class MigrationMappings:
     """Stores mappings between source and target entity IDs."""
     
@@ -45,6 +58,7 @@ class MigrationMappings:
         self.defects = {}
         self.result_hashes = {}
         self.results_done = {}  # project -> source run ids whose results were sent
+        self.param_cases_left_out = {}  # project -> source run id -> source case ids with parameters left out of its case list
         self.target_workspace_hash = None
         # target attachment hash -> the target's own link to it, from the upload
         # response. Text links are rewritten to these.
@@ -78,6 +92,7 @@ class MigrationMappings:
             'defects': getattr(self, 'defects', {}),
             'result_hashes': getattr(self, 'result_hashes', {}),
             'results_done': self.results_done,
+            'param_cases_left_out': self.param_cases_left_out,
             'target_workspace_hash': self.target_workspace_hash,
             'attachment_urls': self.attachment_urls,
         }
@@ -103,7 +118,12 @@ class MigrationMappings:
             self.projects = mappings_dict.get('projects', {})
             self.suites = mappings_dict.get('suites', {})
             self.cases = mappings_dict.get('cases', {})
-            self.runs = mappings_dict.get('runs', {})
+            # JSON stores keys as strings; source run IDs are ints everywhere else,
+            # so without this a resumed run never recognises a run it already made.
+            self.runs = {
+                project: _int_keyed(run_map)
+                for project, run_map in (mappings_dict.get('runs') or {}).items()
+            }
             self.milestones = mappings_dict.get('milestones', {})
             self.configurations = mappings_dict.get('configurations', {})
             self.configuration_groups = mappings_dict.get('configuration_groups', {})
@@ -122,6 +142,7 @@ class MigrationMappings:
             self.defects = mappings_dict.get('defects', {})
             self.result_hashes = mappings_dict.get('result_hashes', {})
             self.results_done = mappings_dict.get('results_done', {})
+            self.param_cases_left_out = mappings_dict.get('param_cases_left_out', {})
             self.target_workspace_hash = mappings_dict.get('target_workspace_hash')
             self.attachment_urls = mappings_dict.get('attachment_urls', {}) or {}
         except FileNotFoundError:
@@ -767,16 +788,27 @@ class QaseRawApiClient:
 
     def create_run(self, project_code: str, run_data: Dict[str, Any]) -> Optional[int]:
         """
-        Create a test run using raw HTTP API.
-        This ensures milestone_id and other fields are properly sent.
-        Retries on HTTP 429 and 5xx with exponential backoff (aligned with SDK path).
-
-        Args:
-            project_code: Project code
-            run_data: Run data dictionary with title, description, milestone_id, etc.
+        Create a test run using raw HTTP API and log any failure.
 
         Returns:
             Created run ID if successful, None otherwise
+        """
+        run_id, status, text = self.create_run_detailed(project_code, run_data)
+        if run_id is None:
+            logger.error("Failed to create run: %s: %s", status, text[:500])
+        return run_id
+
+    def create_run_detailed(
+        self, project_code: str, run_data: Dict[str, Any]
+    ) -> Tuple[Optional[int], Optional[int], str]:
+        """
+        Create a test run using raw HTTP API, without logging failures.
+        This ensures milestone_id and other fields are properly sent.
+        Retries on HTTP 429 and 5xx with exponential backoff (aligned with SDK path).
+
+        Returns:
+            (run_id, http_status, error_text). run_id is None when the run was
+            not created; the caller decides how to report it.
         """
         url = f"{self.base_url}/run/{project_code}"
         max_attempts = 7
@@ -791,17 +823,17 @@ class QaseRawApiClient:
                     response_data = response.json()
                     if response_data.get("status") and response_data.get("result"):
                         result = response_data["result"]
-                        if isinstance(result, dict):
-                            return result.get("id")
+                        if isinstance(result, dict) and result.get("id") is not None:
+                            return result.get("id"), 200, ""
                         if isinstance(result, int):
-                            return result
-                    return None
+                            return result, 200, ""
+                    return None, 200, (response.text or "")[:1000]
 
                 code = response.status_code
-                if code == 429 or (500 <= code <= 599):
+                if code in (408, 429) or (500 <= code <= 599):
                     if attempt < max_attempts - 1:
                         logger.info(
-                            "create_run HTTP %s (attempt %s/%s), retrying in %.1fs — %s",
+                            "create_run HTTP %s (attempt %s/%s), retrying in %.1fs: %s",
                             code,
                             attempt + 1,
                             max_attempts,
@@ -812,12 +844,7 @@ class QaseRawApiClient:
                         delay = min(delay * 2, 60.0)
                         continue
 
-                logger.error(
-                    "Failed to create run: %s — %s",
-                    code,
-                    (response.text or "")[:500],
-                )
-                return None
+                return None, code, (response.text or "")[:1000]
             except requests.exceptions.RequestException as e:
                 if attempt < max_attempts - 1:
                     logger.info(
@@ -830,10 +857,9 @@ class QaseRawApiClient:
                     time.sleep(delay)
                     delay = min(delay * 2, 60.0)
                     continue
-                logger.error("Exception creating run: %s", e)
-                return None
+                return None, None, f"request error: {e}"
 
-        return None
+        return None, None, "no response"
     
     def create_defect(self, project_code: str, defect_data: Dict[str, Any]) -> Optional[int]:
         """

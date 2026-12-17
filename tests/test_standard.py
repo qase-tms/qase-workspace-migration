@@ -1135,9 +1135,386 @@ def test_steps_built_from_the_case_do_not_copy_its_files():
     from migration.create.results import _merge_result_steps_with_case_steps
 
     case_steps = [{"action": "a", "attachments": [{"hash": "h1"}]}]
-    synth = _merge_result_steps_with_case_steps([], case_steps, parent_status_id=2)
-    assert synth == [{"action": "a", "status_id": 2}]
+    # a result without steps gets none, not the case's steps with a made-up status
+    assert _merge_result_steps_with_case_steps([], case_steps, parent_status_id=2) == []
     merged = _merge_result_steps_with_case_steps([{"status": 1}], case_steps)
     assert "attachments" not in merged[0]
     kept = _merge_result_steps_with_case_steps([{"status": 1, "attachments": ["r1"]}], case_steps)
     assert kept[0]["attachments"] == ["r1"], "the result's own step files stay"
+
+
+# --------------------------------------------------------------------------
+# Runs: the 1,024 combination cap, refused runs and resume
+# --------------------------------------------------------------------------
+
+_CAP_BODY = (
+    '{"status":false,"errorMessage":"Too many run case combinations, the maximum '
+    'allowed is 1024. Try to reduce number of case parameters."}'
+)
+
+
+def _runs_harness(monkeypatch, create, run_cases=None, mappings=None, case_mapping=None):
+    """Patch migrate_runs' collaborators; ``create(payload)`` returns an id or raises."""
+    from migration.create import runs as runs_module
+
+    sent = []
+
+    class _FakeRunsApi:
+        def __init__(self, _client):
+            pass
+
+        def create_run(self, code=None, run_create=None):
+            payload = run_create.to_dict()
+            sent.append(payload)
+            return SimpleNamespace(status=True, result=SimpleNamespace(id=create(payload)))
+
+    monkeypatch.setattr(runs_module, "RunsApi", _FakeRunsApi)
+    monkeypatch.setattr(runs_module.time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(
+        runs_module, "extract_run_cases",
+        run_cases or (lambda _svc, _code, _run_id, _cm: [10, 11]),
+    )
+    monkeypatch.setattr(runs_module, "fetch_run_detail_json", lambda *a, **k: {})
+    from migration.extract import milestones as milestones_module
+    monkeypatch.setattr(milestones_module, "extract_milestones", lambda *a, **k: [])
+
+    calls = {"entity": [], "error": []}
+    stats = SimpleNamespace(
+        add_entity=lambda *a, **k: calls["entity"].append(a),
+        add_error=lambda *a, **k: calls["error"].append(a),
+        add_reused=lambda *a, **k: None,
+    )
+    mappings = mappings or SimpleNamespace(
+        runs={}, users={}, milestones={}, get_user_id=lambda _u: 1, trace=None,
+        default_user_id=1,
+    )
+
+    def run(source_runs):
+        return runs_module.migrate_runs(
+            SimpleNamespace(client=None), SimpleNamespace(client=None),
+            "SRC", "TGT", case_mapping or {}, {}, {}, {}, {}, mappings, stats,
+            source_runs_precached=source_runs,
+        )
+
+    return run, sent, calls, mappings
+
+
+def test_run_over_the_combination_cap_is_created_without_its_case_list(monkeypatch, caplog):
+    """
+    Qase refuses a run whose case list holds a case with more than 1,024
+    parameter combinations. The run is then created without a case list, so
+    the results add their own rows, instead of the whole runs step stopping.
+    """
+    from qase.api_client_v1.exceptions import ApiException
+
+    def create(payload):
+        if payload.get("cases"):
+            raise ApiException(status=400, reason="Bad Request", body=_CAP_BODY)
+        return 501
+
+    run, sent, calls, mappings = _runs_harness(monkeypatch, create)
+    with caplog.at_level(logging.WARNING):
+        mapping = run([{
+            "id": 1, "title": "Nightly",
+            "start_time": "2026-12-01T10:00:00+00:00", "end_time": "2026-12-01T11:00:00+00:00",
+        }])
+
+    assert mapping == {1: 501}
+    assert [bool(p.get("cases")) for p in sent] == [True, False], (
+        "first with the case list, then without it"
+    )
+    assert sent[0].get("end_time") and not sent[1].get("end_time"), (
+        "an empty run created with an end time is finished at once and keeps 'passed'"
+    )
+    assert sent[1].get("start_time"), "the start time still goes"
+    assert mappings.runs["SRC"] == {1: 501}
+    assert calls["entity"] == [("runs", 1, 1)]
+    assert not calls["error"], "a run created by the fallback is not an error"
+    assert any("1,024" in r.getMessage() and "Nightly" in r.getMessage() for r in caplog.records)
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records), (
+        "no error lines for a run that was created in the end"
+    )
+
+
+def test_a_refused_run_no_longer_stops_the_runs_step(monkeypatch, caplog):
+    """
+    Runs without a milestone went through a retry helper that re-raised any 4xx,
+    which ended the runs step, lost the runs made so far and skipped results.
+    Now the refused run is reported by its source ID and the others go on.
+    """
+    from qase.api_client_v1.exceptions import ApiException
+
+    def create(payload):
+        if payload["title"] == "Broken":
+            raise ApiException(status=400, reason="Bad Request", body='{"errorMessage":"Nope"}')
+        return {"First": 601, "Third": 603}[payload["title"]]
+
+    run, sent, calls, mappings = _runs_harness(monkeypatch, create)
+    with caplog.at_level(logging.ERROR):
+        mapping = run([
+            {"id": 1, "title": "First"}, {"id": 2, "title": "Broken"}, {"id": 3, "title": "Third"},
+        ])
+
+    assert mapping == {1: 601, 3: 603}
+    assert mappings.runs["SRC"] == {1: 601, 3: 603}
+    assert len(sent) == 3, "a deterministic 400 is not retried"
+    assert calls["entity"] == [("runs", 3, 2)], "the report shows the shortfall"
+    assert calls["error"] and "Run 2 'Broken'" in calls["error"][0][1]
+    assert any("Run 2 'Broken' was not created (HTTP 400)" in r.getMessage() for r in caplog.records)
+
+
+def test_runs_made_before_an_unexpected_error_are_kept(monkeypatch):
+    """Each run is saved as it is made, and the runs count is recorded on the way out."""
+    def run_cases(_svc, _code, run_id, _cm):
+        if run_id == 2:
+            raise RuntimeError("source went away")
+        return [10]
+
+    run, sent, calls, mappings = _runs_harness(
+        monkeypatch, lambda payload: 700 + len(payload["title"]), run_cases=run_cases,
+    )
+    with pytest.raises(RuntimeError):
+        run([{"id": 1, "title": "A"}, {"id": 2, "title": "BB"}, {"id": 3, "title": "CCC"}])
+
+    assert mappings.runs["SRC"] == {1: 701}
+    assert calls["entity"] == [("runs", 3, 1)]
+
+
+def test_resume_recognises_runs_saved_in_mappings_json(monkeypatch, tmp_path):
+    """
+    JSON turns the source run IDs into strings, and the runs step compared them
+    with ints, so a resumed run created every run again. Keys are ints on load.
+    """
+    from migration.utils import MigrationMappings
+
+    saved = MigrationMappings()
+    saved.runs = {"SRC": {5: 50, 6: 60}}
+    path = tmp_path / "mappings.json"
+    saved.save_to_file(str(path))
+    loaded = MigrationMappings()
+    loaded.load_from_file(str(path))
+    assert loaded.runs == {"SRC": {5: 50, 6: 60}}
+
+    loaded.trace = None
+    loaded.get_user_id = lambda _u: 1
+    run, sent, calls, mappings = _runs_harness(
+        monkeypatch, lambda payload: 70, mappings=loaded,
+    )
+    mapping = run([{"id": 5, "title": "Old"}, {"id": 6, "title": "Old too"}, {"id": 7, "title": "New"}])
+
+    assert [p["title"] for p in sent] == ["New"], "only the run not made before is created"
+    assert mapping == {5: 50, 6: 60, 7: 70}
+
+
+def test_project_code_with_a_digit_is_accepted():
+    """The SDK rejects codes like B2B, but Qase accepts them; the script must too."""
+    from migration.create.projects import _project_create_payload
+
+    body = _project_create_payload({"title": "Business to business", "code": "B2B"})
+    assert body.to_dict()["code"] == "B2B"
+    assert body.to_dict()["title"] == "Business to business"
+    # anything else wrong is still caught
+    with pytest.raises(Exception):
+        _project_create_payload({"title": None, "code": "B2B"})
+    with pytest.raises(Exception):
+        _project_create_payload({"title": "Bad", "code": "B-2"})
+
+
+def test_cases_with_parameters_are_left_out_of_the_run_case_list(monkeypatch, caplog):
+    """
+    A result cannot say which parameter combination it was for, so in a run
+    created with a case list it landed on an extra row and every combination
+    row stayed untested. Cases with parameters are left out of the list and get
+    one row from their results; the end time is left for completion to set.
+    """
+    mappings = SimpleNamespace(
+        runs={}, users={}, milestones={}, get_user_id=lambda _u: 1, trace=None,
+        default_user_id=1, parameterised_case_ids={"SRC": {2, 3}},
+    )
+    run_cases = {10: [101, 102, 103], 11: [102, 103], 12: [101]}
+    run, sent, calls, _ = _runs_harness(
+        monkeypatch, lambda payload: 900 + len(sent),
+        run_cases=lambda _svc, _code, run_id, _cm: list(run_cases[run_id]),
+        mappings=mappings, case_mapping={1: 101, 2: 102, 3: 103},
+    )
+    times = {"start_time": "2026-12-01T10:00:00+00:00", "end_time": "2026-12-01T11:00:00+00:00"}
+    with caplog.at_level(logging.WARNING):
+        run([
+            {"id": 10, "title": "Mixed", **times},
+            {"id": 11, "title": "Only parameterised", **times},
+            {"id": 12, "title": "Plain only", **times},
+        ])
+
+    mixed, only_params, plain = sent
+    assert mixed["cases"] == [101], "plain cases keep their rows, untested ones included"
+    assert "end_time" not in mixed and mixed.get("start_time")
+    assert "cases" not in only_params and "end_time" not in only_params
+    assert plain["cases"] == [101] and plain.get("end_time"), "runs without parameters are unchanged"
+    assert any("2 run(s) contain cases with parameters" in r.getMessage() for r in caplog.records)
+
+
+def test_case_has_parameters_reads_both_api_shapes():
+    from migration.create.cases import case_has_parameters
+
+    assert case_has_parameters({"parameters": [{"type": "single"}], "params": {}})
+    assert case_has_parameters({"params": {"Browser": ["Chrome"]}})
+    assert not case_has_parameters({"parameters": [], "params": []})
+    assert not case_has_parameters({})
+
+
+
+def test_step_statuses_are_never_made_up():
+    """
+    Untested steps were sent as "passed", and a result without steps got the
+    case's steps marked "passed". Now an untested step is left out, and a
+    parent step without a status takes its children's worst status.
+    """
+    from migration.create.results import _build_v2_step, _map_step_status_v2
+
+    assert _map_step_status_v2(None) is None
+    assert _map_step_status_v2("untested") is None
+    assert _map_step_status_v2(0) is None
+    assert _map_step_status_v2(2).value == "failed"
+    assert _map_step_status_v2("Blocked").value == "blocked"
+
+    assert _build_v2_step({"action": "Open", "status": None}, {}, None) is None
+    passed = _build_v2_step({"action": "Open", "status": 1}, {}, None)
+    assert passed.execution.status.value == "passed"
+    parent = _build_v2_step(
+        {"action": "Shared", "status": None,
+         "steps": [{"action": "a", "status": 1}, {"action": "b", "status": 2}, {"action": "c"}]},
+        {}, None,
+    )
+    assert parent.execution.status.value == "failed"
+    assert [c["data"]["action"] for c in parent.steps] == ["a", "b"], "the untested child is left out"
+
+
+def test_case_combination_count_matches_how_qase_counts():
+    """A group counts once (its rows); the rest multiply."""
+    from migration.create.cases import case_combination_count
+
+    single = {"type": "single", "item": {"title": "A", "values": ["1", "2", "3"]}}
+    group = {"type": "group", "items": [{"title": "D", "values": ["d1", "d2", "d3", "d4"]},
+                                        {"title": "O", "values": ["o1", "o2", "o3", "o4"]}]}
+    shared = {"shared_id": "x", "type": "single", "item": {"title": "R", "values": [str(i) for i in range(8)]}}
+    assert case_combination_count({"parameters": [single]}) == 3
+    assert case_combination_count({"parameters": [group, shared, single]}) == 4 * 8 * 3
+    assert case_combination_count({"params": {"A": ["1", "2"], "B": ["x", "y", "z"]}}) == 6
+    assert case_combination_count({"parameters": [{"weird": True}]}) is None
+
+
+def test_untested_case_with_parameters_keeps_its_rows(monkeypatch):
+    """
+    A case with parameters but no result in the run stays in the case list,
+    so its untested combination rows appear as in the source. One with results,
+    or over Qase's limit, is left out.
+    """
+    from migration.create import runs as runs_module
+
+    has_results = {2: False, 3: True, 4: False}
+    monkeypatch.setattr(
+        runs_module, "_case_has_results_in_run",
+        lambda _svc, _code, _run, case_id: has_results[case_id],
+    )
+    mappings = SimpleNamespace(
+        runs={}, users={}, milestones={}, get_user_id=lambda _u: 1, trace=None,
+        default_user_id=1, parameterised_case_ids={"SRC": {2, 3, 4}},
+        case_combinations={"SRC": {2: 6, 3: 6, 4: 2000}},
+    )
+    run, sent, calls, _ = _runs_harness(
+        monkeypatch, lambda payload: 77,
+        run_cases=lambda *_a: [101, 102, 103, 104],
+        mappings=mappings, case_mapping={1: 101, 2: 102, 3: 103, 4: 104},
+    )
+    run([{"id": 10, "title": "Mixed", "end_time": "2026-12-01T11:00:00+00:00"}])
+    assert sent[0]["cases"] == [101, 102], (
+        "plain case and untested case 2 stay; case 3 has results, case 4 is over the limit"
+    )
+    assert "end_time" not in sent[0]
+    assert mappings.param_cases_left_out == {"SRC": {"10": [3, 4]}}, (
+        "the results step needs to know which cases to give one row per result"
+    )
+
+
+def test_runs_whose_status_changed_are_named(monkeypatch, caplog):
+    from migration.create import runs as runs_module
+
+    monkeypatch.setattr(runs_module, "_raw_client_for", lambda _svc: object())
+    monkeypatch.setattr(runs_module, "_list_runs_raw", lambda _raw, _code: {
+        501: {"status_text": "passed", "stats": {"total": 2}},
+        502: {"status_text": "failed", "stats": {"total": 3}},
+        503: {"status_text": "in_progress", "stats": {"total": 1}},
+    })
+    source_runs = [
+        {"id": 1, "title": "Big", "status_text": "failed", "stats": {"total": 1001}},
+        {"id": 2, "title": "Same", "status_text": "failed", "stats": {"total": 3}},
+        {"id": 3, "title": "Slow", "status_text": "failed", "stats": {"total": 9}},
+    ]
+    mappings = SimpleNamespace(_runs_to_complete={"SRC": {501: {}, 502: {}, 503: {}}})
+    with caplog.at_level(logging.WARNING):
+        runs_module.report_run_status_changes(
+            SimpleNamespace(client=None), "SRC", "TGT", source_runs,
+            {1: 501, 2: 502, 3: 503}, mappings, wait_seconds=0,
+        )
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("Run 1 'Big': failed in the source, passed in the target (1001 rows in the source, 2" in m
+               for m in messages)
+    assert not any("'Same'" in m for m in messages)
+    assert any("1 run(s) show a different status" in m for m in messages)
+    assert any("still being completed" in m and "503" in m for m in messages), (
+        "a run Qase has not finished completing is named as not compared"
+    )
+
+
+
+def test_each_result_of_a_left_out_case_gets_its_own_row():
+    """
+    Qase tells rows apart by parameter values, and the API does not return a
+    result's real combination. Each result of a case left out of the case list
+    gets a "Source result: N" label, numbered in the order they ran.
+    """
+    from migration.create.results import label_results_of_left_out_cases, _extract_v2_params_from_result
+
+    results = [
+        {"hash": "c", "case_id": 1, "end_time": "2026-12-17T15:47:21+00:00"},
+        {"hash": "a", "case_id": 1, "end_time": "2026-12-17T15:47:19+00:00"},
+        {"hash": "b", "case_id": 1, "end_time": "2026-12-17T15:47:19+00:00"},
+        {"hash": "x", "case_id": 2, "end_time": "2026-12-17T15:47:20+00:00"},
+        {"hash": "y", "case_id": 9, "end_time": "2026-12-17T15:47:20+00:00"},
+    ]
+    assert label_results_of_left_out_cases(results, ["1", 2]) == 4
+    labels = {r["hash"]: (r.get("params") or {}).get("Source result") for r in results}
+    assert labels == {"a": "1", "b": "2", "c": "3", "x": "1", "y": None}, (
+        "numbered per case by time then hash; a case that was not left out is untouched"
+    )
+    params, groups = _extract_v2_params_from_result(results[1])
+    assert params == {"Source result": "1"} and not groups
+    assert label_results_of_left_out_cases(results, None) == 0
+
+
+def test_left_out_cases_survive_a_resume(tmp_path):
+    from migration.utils import MigrationMappings
+
+    saved = MigrationMappings()
+    saved.param_cases_left_out = {"SRC": {"10": [3, 4]}}
+    saved.save_to_file(str(tmp_path / "m.json"))
+    loaded = MigrationMappings()
+    loaded.load_from_file(str(tmp_path / "m.json"))
+    assert loaded.param_cases_left_out == {"SRC": {"10": [3, 4]}}
+
+
+
+def test_labelled_result_sends_empty_param_groups():
+    """
+    For a case with a parameter group, Qase refuses a result whose params lack
+    the group's parameters unless param_groups is given; an empty list passes.
+    """
+    from migration.create.results import _source_to_result_create_v2, SOURCE_RESULT_PARAM
+    import inspect
+
+    src = inspect.getsource(_source_to_result_create_v2)
+    assert 'kwargs["param_groups"] = []' in src and "SOURCE_RESULT_PARAM" in src
+    from qase.api_client_v2.models.result_create import ResultCreate
+    body = ResultCreate(title="t", execution={"status": "passed"},
+                        params={SOURCE_RESULT_PARAM: "1"}, param_groups=[]).to_dict()
+    assert body["param_groups"] == [], "the empty list must reach the API, not be dropped"

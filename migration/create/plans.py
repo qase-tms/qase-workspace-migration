@@ -72,6 +72,16 @@ def migrate_plans(
                 target_case_id = case_mapping[source_case_id]
                 target_case_ids.append(target_case_id)
         
+        if not cases_list:
+            # Nothing is lost here, so it is a warning, not an error that sends
+            # the operator off to migrate cases that do not exist.
+            logger.warning(
+                "Test plan %r was not migrated: the source lists no cases for it, and "
+                "Qase needs at least one case to create a plan",
+                title,
+            )
+            continue
+
         if not target_case_ids:
             # A plan is only as migratable as the cases it points at. Saying
             # which cases are missing turns "9 plans disappeared" into something

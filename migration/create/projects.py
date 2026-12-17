@@ -2,7 +2,9 @@
 Create projects in target Qase workspace.
 """
 import logging
+import re
 from typing import Dict, Any, Optional, List
+from pydantic import ValidationError
 from qase.api_client_v1.api.projects_api import ProjectsApi
 from qase.api_client_v1.models import ProjectCreate
 from qase.api_client_v1.exceptions import ApiException
@@ -23,6 +25,30 @@ def project_has_data(project: Dict[str, Any]) -> bool:
         int(n or 0) > 0
         for n in (counts.get('cases'), counts.get('suites'), counts.get('milestones'), total_runs, total_defects)
     )
+
+
+def _project_create_payload(project_dict: Dict[str, Any]) -> ProjectCreate:
+    """
+    Build the ProjectCreate body. The SDK only allows letters in a project code,
+    but Qase accepts digits too (codes such as B2B exist), so for such a code the
+    SDK's check is skipped once everything else in the body has passed it.
+    """
+    fields = dict(
+        title=project_dict['title'],
+        code=project_dict['code'],
+        description=project_dict.get('description', ''),
+        settings=project_dict.get('settings', {'runs': {'auto_complete': False}}),
+        access=project_dict.get('access', 'all'),
+    )
+    try:
+        return ProjectCreate(**fields)
+    except ValidationError:
+        code = str(fields['code'] or '')
+        if not re.fullmatch(r"[A-Za-z0-9]{2,10}", code) or code.isalpha():
+            raise
+        checked = ProjectCreate(**{**fields, 'code': 'AA'})  # raises on any other problem
+        logger.info("Project code %s has a digit; creating it without the SDK's letters-only check", code)
+        return ProjectCreate.model_construct(**{**checked.__dict__, 'code': code})
 
 
 def create_project(
@@ -72,13 +98,7 @@ def create_project(
     except Exception as e:
         pass
     
-    project_data = ProjectCreate(
-        title=project_dict['title'],
-        code=project_dict['code'],
-        description=project_dict.get('description', ''),
-        settings=project_dict.get('settings', {'runs': {'auto_complete': False}}),
-        access=project_dict.get('access', 'all')
-    )
+    project_data = _project_create_payload(project_dict)
     
     try:
         create_response = retry_with_backoff(
